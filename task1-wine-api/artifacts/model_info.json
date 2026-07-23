@@ -1,0 +1,19 @@
+{
+  "model_version": "1.0.0",
+  "model_type": "RandomForestClassifier",
+  "features": [
+    "fixed_acidity",
+    "volatile_acidity",
+    "citric_acid",
+    "residual_sugar",
+    "chlorides",
+    "free_sulfur_dioxide",
+    "total_sulfur_dioxide",
+    "density",
+    "pH",
+    "sulphates",
+    "alcohol"
+  ],
+  "target_definition": "Binary classification: good (quality >= 7) vs not_good",
+  "threshold": 0.5
+}
