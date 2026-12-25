@@ -38,7 +38,7 @@ class WineFeatures(BaseModel):
 
 
 class BatchPredictionRequest(BaseModel):
-    records: List[WineFeatures] = Field(..., min_length=1)
+    records: List[WineFeatures] = Field(..., min_length=1, max_length=1000)
 
 
 class PredictionItem(BaseModel):

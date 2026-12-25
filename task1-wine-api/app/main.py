@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
@@ -16,7 +17,7 @@ from .schemas import (
 )
 
 
-predictor = PredictorService(artifacts_dir="artifacts")
+predictor = PredictorService(artifacts_dir=Path(__file__).resolve().parent.parent / "artifacts")
 
 
 @asynccontextmanager

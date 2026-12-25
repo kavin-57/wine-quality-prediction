@@ -19,14 +19,16 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_validate, train_test_split
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 
 RANDOM_STATE = 42
-MODEL_VERSION = "1.0.0"
-ARTIFACTS_DIR = Path("artifacts")
-DATA_DIR = Path("data")
+MODEL_VERSION = "1.1.0"
+BASE_DIR = Path(__file__).resolve().parent
+ARTIFACTS_DIR = BASE_DIR / "artifacts"
+DATA_DIR = BASE_DIR / "data"
 
 RED_WINE_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/wine-quality/winequality-red.csv"
 WHITE_WINE_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/wine-quality/winequality-white.csv"
@@ -112,32 +114,14 @@ def run_eda(df: pd.DataFrame) -> None:
     plt.close()
 
 
-def clip_outliers_iqr(df: pd.DataFrame, columns: List[str]) -> pd.DataFrame:
-    clipped = df.copy()
-    for col in columns:
-        q1 = clipped[col].quantile(0.25)
-        q3 = clipped[col].quantile(0.75)
-        iqr = q3 - q1
-        lower = q1 - 1.5 * iqr
-        upper = q3 + 1.5 * iqr
-        clipped[col] = clipped[col].clip(lower=lower, upper=upper)
-    return clipped
-
-
 def preprocess(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series]:
-    cleaned = df.copy()
-
-    # Fill missing values (if any) with median
-    for col in FEATURE_COLUMNS:
-        if cleaned[col].isna().any():
-            cleaned[col] = cleaned[col].fillna(cleaned[col].median())
-
-    # Outlier handling via IQR clipping
-    cleaned = clip_outliers_iqr(cleaned, FEATURE_COLUMNS)
+    # The dataset repeats many rows. A copy in both train and test would inflate scores.
+    unique = df.drop_duplicates().reset_index(drop=True)
+    print(f"Dropped {len(df) - len(unique)} duplicate rows")
 
     # Classification target: good wine if quality >= 7
-    y = (cleaned["quality"] >= 7).astype(int)
-    X = cleaned[FEATURE_COLUMNS]
+    y = (unique["quality"] >= 7).astype(int)
+    X = unique[FEATURE_COLUMNS]
     return X, y
 
 
@@ -152,12 +136,6 @@ def evaluate_model(y_true: np.ndarray, y_pred: np.ndarray, y_proba: np.ndarray) 
     }
 
 
-def cross_val_summary(model, X: np.ndarray, y: pd.Series, cv) -> Dict[str, float]:
-    scoring = ["accuracy", "precision", "recall", "f1", "roc_auc"]
-    scores = cross_validate(model, X, y, cv=cv, scoring=scoring, n_jobs=-1)
-    return {f"cv_{metric}": float(scores[f"test_{metric}"].mean()) for metric in scoring}
-
-
 def main() -> None:
     ensure_directories()
 
@@ -165,114 +143,63 @@ def main() -> None:
     run_eda(df)
 
     X, y = preprocess(df)
-
     X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=0.2,
-        random_state=RANDOM_STATE,
-        stratify=y,
-    )
+        X, y, test_size=0.2, random_state=RANDOM_STATE, stratify=y)
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
 
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
+    # Each candidate is a pipeline, so scaling is learned from training folds only.
+    candidates = {
+        "logistic_regression": (
+            make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, random_state=RANDOM_STATE)),
+            {"logisticregression__C": [0.1, 1.0, 10.0],
+             "logisticregression__class_weight": [None, "balanced"]},
+        ),
+        "random_forest": (
+            make_pipeline(StandardScaler(), RandomForestClassifier(random_state=RANDOM_STATE)),
+            {"randomforestclassifier__n_estimators": [200],
+             "randomforestclassifier__max_depth": [None, 12],
+             "randomforestclassifier__min_samples_leaf": [1, 2, 4],
+             "randomforestclassifier__class_weight": [None, "balanced"]},
+        ),
+    }
 
-    cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=RANDOM_STATE)
+    searches = {}
+    for name, (pipeline, grid) in candidates.items():
+        searches[name] = GridSearchCV(pipeline, grid, scoring="f1", cv=cv, n_jobs=-1)
+        searches[name].fit(X_train, y_train)
+        print(f"{name}: cross-validated F1 = {searches[name].best_score_:.3f}")
 
-    lr = LogisticRegression(max_iter=2000, random_state=RANDOM_STATE)
-    rf = RandomForestClassifier(n_estimators=200, random_state=RANDOM_STATE, n_jobs=-1)
-
-    lr_cv = cross_val_summary(lr, X_train_scaled, y_train, cv)
-    rf_cv = cross_val_summary(rf, X_train_scaled, y_train, cv)
-
-    lr.fit(X_train_scaled, y_train)
-    rf.fit(X_train_scaled, y_train)
-
-    lr_pred = lr.predict(X_test_scaled)
-    rf_pred = rf.predict(X_test_scaled)
-
-    lr_proba = lr.predict_proba(X_test_scaled)[:, 1]
-    rf_proba = rf.predict_proba(X_test_scaled)[:, 1]
-
-    lr_test_metrics = evaluate_model(y_test.to_numpy(), lr_pred, lr_proba)
-    rf_test_metrics = evaluate_model(y_test.to_numpy(), rf_pred, rf_proba)
-
-    # Choose best by F1 on test before tuning
-    baseline_best_name = "random_forest" if rf_test_metrics["f1"] >= lr_test_metrics["f1"] else "logistic_regression"
-
-    if baseline_best_name == "random_forest":
-        base_model = RandomForestClassifier(random_state=RANDOM_STATE, n_jobs=-1)
-        param_grid = {
-            "n_estimators": [150, 250],
-            "max_depth": [None, 12],
-            "min_samples_split": [2, 5],
-            "min_samples_leaf": [1, 2],
-            "class_weight": [None, "balanced"],
-        }
-    else:
-        base_model = LogisticRegression(max_iter=3000, random_state=RANDOM_STATE)
-        param_grid = {
-            "C": [0.01, 0.1, 1.0, 5.0, 10.0],
-            "solver": ["lbfgs"],
-            "class_weight": [None, "balanced"],
-        }
-
-    grid = GridSearchCV(
-        estimator=base_model,
-        param_grid=param_grid,
-        scoring="f1",
-        cv=cv,
-        n_jobs=-1,
-        verbose=1,
-    )
-    grid.fit(X_train_scaled, y_train)
-
-    best_model = grid.best_estimator_
-    tuned_pred = best_model.predict(X_test_scaled)
-    tuned_proba = best_model.predict_proba(X_test_scaled)[:, 1]
-    tuned_metrics = evaluate_model(y_test.to_numpy(), tuned_pred, tuned_proba)
+    # Choose by cross-validation only; the test set is used once, at the end.
+    best_name = max(searches, key=lambda n: searches[n].best_score_)
+    best_model = searches[best_name].best_estimator_
+    test_metrics = evaluate_model(
+        y_test.to_numpy(), best_model.predict(X_test), best_model.predict_proba(X_test)[:, 1])
 
     # Save confusion matrix plot for tuned model
-    cm = np.array(tuned_metrics["confusion_matrix"])
+    cm = np.array(test_metrics["confusion_matrix"])
     plt.figure(figsize=(6, 5))
     sns.heatmap(cm, annot=True, fmt="d", cmap="Blues")
-    plt.title("Tuned Model Confusion Matrix")
+    plt.title("Confusion Matrix (test set)")
     plt.xlabel("Predicted")
     plt.ylabel("Actual")
     plt.tight_layout()
     plt.savefig(ARTIFACTS_DIR / "confusion_matrix.png", dpi=200)
     plt.close()
 
-    # Persist artifacts
-    joblib.dump(best_model, ARTIFACTS_DIR / "model.joblib")
-    joblib.dump(scaler, ARTIFACTS_DIR / "scaler.joblib")
+    # One file holds the scaler and the model together.
+    joblib.dump(best_model, ARTIFACTS_DIR / "model.joblib", compress=3)
 
     metrics_payload = {
         "model_version": MODEL_VERSION,
         "random_state": RANDOM_STATE,
-        "dataset_shape": list(df.shape),
+        "rows_total": len(df),
+        "rows_after_removing_duplicates": len(X),
         "target_definition": "good if quality >= 7 else not_good",
-        "class_distribution": {
-            "not_good": int((y == 0).sum()),
-            "good": int((y == 1).sum()),
-        },
-        "baseline_models": {
-            "logistic_regression": {
-                "cv": lr_cv,
-                "test": lr_test_metrics,
-            },
-            "random_forest": {
-                "cv": rf_cv,
-                "test": rf_test_metrics,
-            },
-        },
-        "selected_model_for_tuning": baseline_best_name,
-        "grid_search": {
-            "best_params": grid.best_params_,
-            "best_cv_f1": float(grid.best_score_),
-        },
-        "final_test_metrics": tuned_metrics,
+        "class_distribution": {"not_good": int((y == 0).sum()), "good": int((y == 1).sum())},
+        "cross_validated_f1": {n: float(s.best_score_) for n, s in searches.items()},
+        "selected_model": best_name,
+        "best_params": searches[best_name].best_params_,
+        "final_test_metrics": test_metrics,
     }
 
     with open(ARTIFACTS_DIR / "metrics.json", "w", encoding="utf-8") as f:
@@ -280,7 +207,7 @@ def main() -> None:
 
     model_info = {
         "model_version": MODEL_VERSION,
-        "model_type": type(best_model).__name__,
+        "model_type": type(best_model[-1]).__name__,
         "features": FEATURES_API_NAMES,
         "target_definition": "Binary classification: good (quality >= 7) vs not_good",
         "threshold": 0.5,
@@ -290,9 +217,8 @@ def main() -> None:
         json.dump(model_info, f, indent=2)
 
     print("\nTraining complete.")
-    print(f"Best model: {type(best_model).__name__}")
-    print(f"Best params: {grid.best_params_}")
-    print("Final test metrics:", tuned_metrics)
+    print(f"Best model: {best_name}")
+    print("Final test metrics:", test_metrics)
     print(f"Artifacts saved in: {ARTIFACTS_DIR.resolve()}")
 
 

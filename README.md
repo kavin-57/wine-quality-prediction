@@ -1,175 +1,60 @@
-# Task 1 — Wine Quality Prediction (Training + FastAPI Serving)
+# Wine Quality Prediction
 
-This project builds an end-to-end machine learning pipeline for predicting wine quality using physicochemical features from the UCI Wine Quality dataset, and serves predictions through a FastAPI REST API.
+Predicts whether a wine is **good** (quality 7 or higher) from 11 laboratory measurements, and serves the model through a FastAPI REST API. Data: [UCI Wine Quality](https://archive.ics.uci.edu/dataset/186/wine+quality), red and white combined.
 
-## 1) Approach Choice (Classification vs Regression)
+## Results
 
-I chose **binary classification**:
-- **good** wine if `quality >= 7`
-- **not_good** wine if `quality < 7`
+Random Forest, measured on a 20% test set that was not used to train or choose the model:
 
-### Why this choice?
-1. It aligns with a practical business decision boundary (good vs not good).
-2. It enables confidence/probability output naturally via `predict_proba`.
-3. It supports clear precision/recall/F1 monitoring in production.
+| Accuracy | Precision | Recall | F1 | ROC AUC |
+|---|---|---|---|---|
+| 0.83 | 0.53 | 0.64 | 0.58 | 0.87 |
 
----
+About 81% of wines are "not good", so accuracy alone says little: always answering "not good" would score about as high. F1 and ROC AUC are the better guides.
 
-## 2) Project Structure
+## Run the API
 
-```text
-task1-wine-api/
-├── data/                 # downloaded raw CSV files
-├── artifacts/            # model, scaler, metrics and EDA plots
-├── app/
-│   ├── __init__.py
-│   ├── main.py           # FastAPI app + routes
-│   ├── schemas.py        # Pydantic request/response models
-│   └── predictor.py      # model loading + inference logic
-├── train.py              # training pipeline
-├── requirements.txt
-├── Dockerfile
-└── README.md
-```
+A trained model is included. Needs Python 3.10 to 3.13.
 
----
-
-## 3) Setup
-
-```bash
+```powershell
 cd task1-wine-api
 python -m venv .venv
-source .venv/bin/activate   # On Windows: .venv\Scripts\activate
+.venv\Scripts\activate
 pip install -r requirements.txt
+uvicorn app.main:app
 ```
 
----
+Try it at http://127.0.0.1:8000/docs.
 
-## 4) Train the Model
+With Docker:
 
-Run training end-to-end:
+```powershell
+cd task1-wine-api
+docker build -t wine-quality-api .
+docker run --rm -p 127.0.0.1:8000:8000 wine-quality-api
+```
 
-```bash
+| Method | Path | Description |
+|---|---|---|
+| GET | `/health` | Whether the model is loaded |
+| GET | `/model-info` | Model type, features and test scores |
+| POST | `/predict` | One wine |
+| POST | `/predict-batch` | Up to 1000 wines: `{"records": [...]}` |
+
+```powershell
+$wine = '{"fixed_acidity":7.4,"volatile_acidity":0.7,"citric_acid":0,"residual_sugar":1.9,"chlorides":0.076,"free_sulfur_dioxide":11,"total_sulfur_dioxide":34,"density":0.9978,"pH":3.51,"sulphates":0.56,"alcohol":9.4}'
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/predict -ContentType application/json -Body $wine
+```
+
+## Retrain
+
+```powershell
 python train.py
 ```
 
-What `train.py` does:
-1. Downloads red and white wine CSV files (if missing) into `data/`.
-2. Performs EDA:
-   - prints shape and missing values
-   - prints target distribution
-   - saves plots to `artifacts/`
-3. Preprocesses data:
-   - median imputation for missing values
-   - IQR-based outlier clipping
-   - standard scaling via `StandardScaler`
-4. Splits data into train/test with fixed `random_state=42` and stratification.
-5. Trains 2 baseline models with cross-validation:
-   - Logistic Regression
-   - Random Forest Classifier
-6. Compares models using classification metrics.
-7. Tunes best baseline model via `GridSearchCV`.
-8. Saves outputs:
-   - `artifacts/model.joblib`
-   - `artifacts/scaler.joblib`
-   - `artifacts/metrics.json`
-   - `artifacts/model_info.json`
-   - EDA and confusion matrix plots
+This removes duplicate rows, compares Logistic Regression and Random Forest by 5-fold cross-validated F1, tests the winner once, and writes the model, metrics and plots to `artifacts/`.
 
----
+## Notes
 
-## 5) Run the API
-
-```bash
-uvicorn app.main:app --reload
-```
-
-API docs:
-- Swagger UI: `http://127.0.0.1:8000/docs`
-
----
-
-## 6) Endpoints
-
-### GET `/` or `/health`
-Health check and model status.
-
-### GET `/model-info`
-Returns model type, expected features, target definition, and final test metrics.
-
-### POST `/predict`
-Predict one record.
-
-Example:
-```bash
-curl -X POST "http://127.0.0.1:8000/predict" \
-  -H "Content-Type: application/json" \
-  -d '{
-        "fixed_acidity": 7.4,
-        "volatile_acidity": 0.70,
-        "citric_acid": 0.0,
-        "residual_sugar": 1.9,
-        "chlorides": 0.076,
-        "free_sulfur_dioxide": 11,
-        "total_sulfur_dioxide": 34,
-        "density": 0.9978,
-        "pH": 3.51,
-        "sulphates": 0.56,
-        "alcohol": 9.4
-      }'
-```
-
-### POST `/predict-batch`
-Predict multiple records in one request.
-
-Body format:
-```json
-{
-  "records": [
-    {
-      "fixed_acidity": 7.4,
-      "volatile_acidity": 0.70,
-      "citric_acid": 0.0,
-      "residual_sugar": 1.9,
-      "chlorides": 0.076,
-      "free_sulfur_dioxide": 11,
-      "total_sulfur_dioxide": 34,
-      "density": 0.9978,
-      "pH": 3.51,
-      "sulphates": 0.56,
-      "alcohol": 9.4
-    }
-  ]
-}
-```
-
----
-
-## 7) Validation and Error Handling
-
-- All 11 input features are validated with Pydantic type and range constraints.
-- Invalid input automatically returns clear 422 validation errors.
-- If model artifacts are missing, API returns 503/500 with clear message.
-- Model is loaded once at startup via FastAPI lifespan.
-
----
-
-## 8) Docker (Bonus)
-
-Build image:
-```bash
-docker build -t wine-quality-api .
-```
-
-Run container:
-```bash
-docker run --rm -p 8000:8000 wine-quality-api
-```
-
----
-
-## 9) Reproducibility Notes
-
-- Fixed random seed (`random_state=42`) is used for data split, CV, and model training.
-- Evaluation metrics and selected hyperparameters are stored in `artifacts/metrics.json`.
-- `train.py` is a single-command reproducible pipeline.
+- Wine colour is not used as a feature.
+- The API has no sign-in. Run it on a trusted network.
